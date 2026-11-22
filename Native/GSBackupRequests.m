@@ -354,6 +354,7 @@ static void GSStart(id request, SEL selector, IMP original) {
                                      : nil;
             NSString *job = nil;
             NSArray *uploadedSHA1s = nil;
+            NSString *uploadedJob = nil;
             NSDictionary *known =
                 !error && authorized && revision ? GSUploadedAsset(uploadKey) : nil;
             if (known) {
@@ -367,6 +368,7 @@ static void GSStart(id request, SEL selector, IMP original) {
                     // Uploaded before the rendered image was added: keep that DNG and
                     // send only the rendered image Google Photos fingerprints.
                     uploadedSHA1s = knownSHA1s;
+                    uploadedJob = known[@"j"];
                     GSCount(@"renderedAddedToRAW");
                 } else if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length]) {
                     job = known[@"j"];
@@ -376,7 +378,7 @@ static void GSStart(id request, SEL selector, IMP original) {
                     GSRememberUploadedAsset(uploadKey, nil); // Edited, cleared or not finished.
                 }
             }
-            BOOL reused = job != nil;
+            BOOL reused = job != nil, renderedMissing = NO;
             if (!reused) {
                 NSURL *directory = [NSURL
                     fileURLWithPath:[NSTemporaryDirectory()
@@ -407,9 +409,12 @@ static void GSStart(id request, SEL selector, IMP original) {
                             [pending addObject:file]; // Skip a component already uploaded.
                     }
                     transfer.sha1s = hashes;
+                    // A ProRAW export without its rendered image (e.g. render failed) is
+                    // not remembered as final, so a later rescan adds the rendered image.
+                    renderedMissing = files.count == 1 && GSAssetIsRAWOnly(asset);
                     job = pending.count ? GSImportFiles(pending, destination, quality,
                                                         asset.creationDate, &error)
-                                        : nil;
+                                        : uploadedJob; // Every component is already uploaded.
                 }
                 [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
             }
@@ -429,14 +434,15 @@ static void GSStart(id request, SEL selector, IMP original) {
                     NSString *phase = state[@"state"];
                     if ([phase isEqual:@"completed"]) {
                         completed = [state[@"mediaKey"] length] > 0;
-                        if (completed && !reused && revision)
-                            GSRememberUploadedAsset(
-                                uploadKey, @{
-                                    @"v" : @2,
-                                    @"r" : revision,
-                                    @"j" : job,
-                                    @"s" : transfer.sha1s ?: @[]
-                                });
+                        if (completed && !reused && revision) {
+                            NSMutableDictionary *entry =
+                                [@{@"r" : revision,
+                                   @"j" : job,
+                                   @"s" : transfer.sha1s ?: @[]} mutableCopy];
+                            if (!renderedMissing)
+                                entry[@"v"] = @2;
+                            GSRememberUploadedAsset(uploadKey, entry);
+                        }
                         break;
                     }
                     if ([phase isEqual:@"failed"] || [phase isEqual:@"cancelled"])

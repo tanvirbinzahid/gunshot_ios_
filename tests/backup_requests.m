@@ -809,6 +809,26 @@ int main(void) {
             NSUInteger uploads = pass == 2 ? 2 : 1;
             assert(exports == exported + uploads && queued == before + uploads);
         }
+        // A ProRAW export whose rendered image failed uploads the DNG but is not final:
+        // the next rescan adds only the rendered image instead of reusing the DNG.
+        atomic_store(&fixtureRAWOnly, YES);
+        atomic_store(&writeExport, YES);
+        PHAsset *unrendered = [PHAsset new];
+        unrendered.localIdentifier = NSUUID.UUID.UUIDString;
+        unrendered.modificationDate = [NSDate dateWithTimeIntervalSince1970:4000];
+        exported = exports;
+        before = queued;
+        finished = successes + failures;
+        for (NSUInteger pass = 0; pass < 2; pass++) {
+            atomic_store(&exportRendered, pass == 1);
+            id retry = Request(GMUAssetUploadRequest.class,
+                               [[GIPGaiaAccountID alloc] initWithGaiaID:@"fixture-user-A"]);
+            [retry setAsset:unrendered];
+            [retry start];
+            Drain(finished + pass + 1);
+            assert(exports == exported + pass + 1 && queued == before + pass + 1);
+            assert([lastImported isEqual:pass ? @[ @"rendered.heic" ] : @[ @"original.heic" ]]);
+        }
         // An upload made before the rendered image existed keeps its DNG and adds only
         // the rendered image Google Photos fingerprints; the next rescan reuses both.
         atomic_store(&fixtureRAWOnly, YES);
@@ -842,7 +862,7 @@ int main(void) {
         atomic_store(&exportRendered, NO);
         atomic_store(&writeExport, NO);
         NSDictionary *fingerprints = GSBackupRequestsSnapshot();
-        assert([fingerprints[@"renderedAddedToRAW"] integerValue] == 1);
+        assert([fingerprints[@"renderedAddedToRAW"] integerValue] == 2);
         assert([fingerprints[@"reusedUpload"] integerValue] == 2);
         assert([fingerprints[@"fingerprintMatchesUpload"] integerValue] == 1);
         assert([fingerprints[@"fingerprintDiffersFromUpload"] integerValue] == 1);
