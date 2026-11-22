@@ -2,6 +2,7 @@
 #import "GSExporter.h"
 #import "../Shared/IPCProtocol.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/message.h>
 
 static PHAssetResource *GSPreferredResource(NSArray<PHAssetResource *> *resources,
                                             NSArray<NSNumber *> *types) {
@@ -19,17 +20,69 @@ static PHAssetResource *GSPreferredResource(NSArray<PHAssetResource *> *resource
         }
     return raw; // Preserve RAW when no rendered/JPEG companion exists.
 }
-static NSArray<NSURL *> *GSWriteCurrentResources(PHAsset *asset, NSURL *directory,
-                                                 NSError **error) {
-    NSArray *resources = [PHAssetResource assetResourcesForAsset:asset];
-    NSMutableArray *chosen = [NSMutableArray array];
-    PHAssetResource *primary = GSPreferredResource(
+// Google Photos fingerprints a RAW-only (ProRAW) photo by its current rendered
+// image data, not the DNG. Export those exact bytes so its existence check can
+// recognise the upload; the DNG is uploaded alongside it.
+static NSURL *GSWriteRenderedImage(PHAsset *asset, NSURL *directory, NSString *stem) {
+    Class managerClass = NSClassFromString(@"PHImageManager"),
+          optionsClass = NSClassFromString(@"PHImageRequestOptions");
+    SEL make = NSSelectorFromString(@"defaultManager"),
+        request = NSSelectorFromString(@"requestImageDataAndOrientationForAsset:options:"
+                                       @"resultHandler:");
+    id manager = [managerClass respondsToSelector:make]
+                     ? ((id(*)(id, SEL))objc_msgSend)(managerClass, make)
+                     : nil;
+    if (!optionsClass || ![manager respondsToSelector:request])
+        return nil;
+    id options = [optionsClass new];
+    [options setValue:@0 forKey:@"version"];      // PHImageRequestOptionsVersionCurrent
+    [options setValue:@1 forKey:@"deliveryMode"]; // High quality: full image data.
+    [options setValue:@YES forKey:@"networkAccessAllowed"];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSData *data = nil;
+    __block NSString *type = nil;
+    void (^handler)(NSData *, NSString *, uint32_t, NSDictionary *) =
+        ^(NSData *result, NSString *uti, uint32_t orientation, NSDictionary *info) {
+            data = result;
+            type = uti;
+            dispatch_semaphore_signal(done);
+        };
+    ((int32_t(*)(id, SEL, id, id, id))objc_msgSend)(manager, request, asset, options, handler);
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC)))
+        return nil;
+    UTType *format = type ? [UTType typeWithIdentifier:type] : nil;
+    NSString *extension = format.preferredFilenameExtension;
+    if (!data.length || !extension || [format conformsToType:UTTypeRAWImage])
+        return nil;
+    NSURL *url =
+        [directory URLByAppendingPathComponent:[stem stringByAppendingPathExtension:extension]];
+    return [data writeToURL:url options:NSDataWritingWithoutOverwriting error:nil] ? url : nil;
+}
+static PHAssetResource *GSPrimaryResource(PHAsset *asset, NSArray *resources) {
+    return GSPreferredResource(
         resources, asset.mediaType == PHAssetMediaTypeVideo
                        ? @[ @(PHAssetResourceTypeFullSizeVideo), @(PHAssetResourceTypeVideo) ]
                        : @[
                              @(PHAssetResourceTypeFullSizePhoto), @(PHAssetResourceTypePhoto),
                              @(PHAssetResourceTypeAlternatePhoto)
                          ]);
+}
+static BOOL GSIsRAWOnly(PHAsset *asset, NSArray *resources, PHAssetResource *primary) {
+    // GSPreferredResource returns RAW only when no rendered companion exists.
+    return primary && asset.mediaType == PHAssetMediaTypeImage &&
+           !(asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) &&
+           [[UTType typeWithIdentifier:primary.uniformTypeIdentifier]
+               conformsToType:UTTypeRAWImage];
+}
+BOOL GSAssetIsRAWOnly(PHAsset *asset) {
+    NSArray *resources = [PHAssetResource assetResourcesForAsset:asset];
+    return GSIsRAWOnly(asset, resources, GSPrimaryResource(asset, resources));
+}
+static NSArray<NSURL *> *GSWriteCurrentResources(PHAsset *asset, NSURL *directory,
+                                                 NSError **error) {
+    NSArray *resources = [PHAssetResource assetResourcesForAsset:asset];
+    NSMutableArray *chosen = [NSMutableArray array];
+    PHAssetResource *primary = GSPrimaryResource(asset, resources);
     if (primary)
         [chosen addObject:primary];
     if (primary && asset.mediaType == PHAssetMediaTypeImage &&
@@ -91,6 +144,15 @@ static NSArray<NSURL *> *GSWriteCurrentResources(PHAsset *asset, NSURL *director
             return nil;
         }
         [files addObject:url];
+    }
+    if (GSIsRAWOnly(asset, resources, primary)) {
+        // Rendered first: it is the item Google Photos recognises as backed up.
+        // Without it the DNG alone is still uploaded, as before.
+        NSURL *rendered = GSWriteRenderedImage(
+            asset, directory,
+            primary.originalFilename.lastPathComponent.stringByDeletingPathExtension);
+        if (rendered)
+            [files insertObject:rendered atIndex:0];
     }
     return files;
 }

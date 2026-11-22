@@ -56,6 +56,28 @@ static NSData *OriginalBytes(BOOL movie) {
 @end
 @implementation PHAssetResourceRequestOptions
 @end
+// The rendered current image a RAW-only photo is fingerprinted by.
+@interface PHImageRequestOptions : NSObject
+@property (nonatomic) NSInteger version, deliveryMode;
+@property (nonatomic) BOOL networkAccessAllowed;
+@end
+@implementation PHImageRequestOptions
+@end
+@interface PHImageManager : NSObject
+@end
+@implementation PHImageManager
++ (instancetype)defaultManager {
+    return [self new];
+}
+- (int32_t)requestImageDataAndOrientationForAsset:(PHAsset *)asset
+                                          options:(PHImageRequestOptions *)options
+                                    resultHandler:(void (^)(NSData *, NSString *, uint32_t,
+                                                            NSDictionary *))handler {
+    assert(options.version == 0 && options.deliveryMode == 1 && options.networkAccessAllowed);
+    handler(OriginalBytes(NO), @"public.heic", 1, nil);
+    return 1;
+}
+@end
 @implementation PHAssetResourceManager
 + (instancetype)defaultManager {
     static id manager;
@@ -262,7 +284,9 @@ int main(void) {
             raw.unreadable = YES;
             CheckRendition(@[ raw, jpeg ], PHAssetMediaTypeImage, NO, nil);
             raw.unreadable = NO;
-            CheckRendition(@[ raw ], PHAssetMediaTypeImage, NO, @[ @"original.DNG" ]);
+            // ProRAW: the rendered current image (what Google Photos fingerprints) and the DNG.
+            CheckRendition(@[ raw ], PHAssetMediaTypeImage, NO,
+                           @[ @"original.heic", @"original.DNG" ]);
             CheckRendition(@[ jpeg, edited ], PHAssetMediaTypeImage, NO, @[ @"edited.HEIC" ]);
             CheckRendition(@[ jpeg, movie, editedMovie, edited ], PHAssetMediaTypeImage, YES,
                            @[ @"edited.HEIC", @"edited.MOV" ]);

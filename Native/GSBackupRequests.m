@@ -307,6 +307,8 @@ static void GSStart(id request, SEL selector, IMP original) {
     transfer.asset = asset;
     objc_setAssociatedObject(request, &GSTransferKey, transfer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     GSCount(@"intercepted");
+    if (asset.mediaType == PHAssetMediaTypeVideo)
+        GSCount(@"videoIntercepted");
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *account = GSNativeAccountSummary();
         NSString *destination = GSNativeRoutingAccount();
@@ -351,6 +353,7 @@ static void GSStart(id request, SEL selector, IMP original) {
                                      ? @(floor(asset.modificationDate.timeIntervalSince1970))
                                      : nil;
             NSString *job = nil;
+            NSArray *uploadedSHA1s = nil;
             NSDictionary *known =
                 !error && authorized && revision ? GSUploadedAsset(uploadKey) : nil;
             if (known) {
@@ -358,9 +361,16 @@ static void GSStart(id request, SEL selector, IMP original) {
                     [known[@"r"] isEqual:revision] && [known[@"j"] isKindOfClass:NSString.class]
                         ? GSRequest(@{@"op" : @"job", @"id" : known[@"j"]}, nil)
                         : nil;
-                if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length]) {
+                NSArray *knownSHA1s = [known[@"s"] isKindOfClass:NSArray.class] ? known[@"s"] : nil;
+                if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length] &&
+                    ![known[@"v"] isEqual:@2] && GSAssetIsRAWOnly(asset)) {
+                    // Uploaded before the rendered image was added: keep that DNG and
+                    // send only the rendered image Google Photos fingerprints.
+                    uploadedSHA1s = knownSHA1s;
+                    GSCount(@"renderedAddedToRAW");
+                } else if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length]) {
                     job = known[@"j"];
-                    transfer.sha1s = [known[@"s"] isKindOfClass:NSArray.class] ? known[@"s"] : nil;
+                    transfer.sha1s = knownSHA1s;
                     GSCount(@"reusedUpload");
                 } else {
                     GSRememberUploadedAsset(uploadKey, nil); // Edited, cleared or not finished.
@@ -387,14 +397,19 @@ static void GSStart(id request, SEL selector, IMP original) {
                 if (files && !authorized && !transfer.cancelled)
                     GSCount(@"authorizationChanged");
                 if (authorized && files) {
-                    NSMutableArray *hashes = [NSMutableArray array];
+                    NSMutableArray *hashes = [NSMutableArray array],
+                                   *pending = [NSMutableArray array];
                     for (NSURL *file in files) {
                         NSString *hash = GSFileSHA1(file);
                         if (hash)
                             [hashes addObject:hash];
+                        if (!hash || ![uploadedSHA1s containsObject:hash])
+                            [pending addObject:file]; // Skip a component already uploaded.
                     }
                     transfer.sha1s = hashes;
-                    job = GSImportFiles(files, destination, quality, asset.creationDate, &error);
+                    job = pending.count ? GSImportFiles(pending, destination, quality,
+                                                        asset.creationDate, &error)
+                                        : nil;
                 }
                 [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
             }
@@ -416,10 +431,12 @@ static void GSStart(id request, SEL selector, IMP original) {
                         completed = [state[@"mediaKey"] length] > 0;
                         if (completed && !reused && revision)
                             GSRememberUploadedAsset(
-                                uploadKey,
-                                @{@"r" : revision,
-                                  @"j" : job,
-                                  @"s" : transfer.sha1s ?: @[]});
+                                uploadKey, @{
+                                    @"v" : @2,
+                                    @"r" : revision,
+                                    @"j" : job,
+                                    @"s" : transfer.sha1s ?: @[]
+                                });
                         break;
                     }
                     if ([phase isEqual:@"failed"] || [phase isEqual:@"cancelled"])
@@ -575,6 +592,8 @@ static BOOL GSBlockNative(void) {
 static void GSGuard(id request, SEL selector, IMP original) {
     if (GSBlockNative() || objc_getAssociatedObject(request, &GSTransferKey)) {
         GSCount(@"nativePayloadBlocked");
+        if (!objc_getAssociatedObject(request, &GSTransferKey))
+            GSCount(@"nativeBlockedWithoutHandoff"); // Never reached GoToHP (e.g. videos).
         GSFail(request, 4);
         return;
     }
@@ -623,6 +642,8 @@ static void GSBindBackground(Class c) {
     GSReplace(c, upload, imp_implementationWithBlock(^(id request, id fingerprint) {
                   if (GSBlockNative() || objc_getAssociatedObject(request, &GSTransferKey)) {
                       GSCount(@"nativePayloadBlocked");
+                      if (!objc_getAssociatedObject(request, &GSTransferKey))
+                          GSCount(@"nativeBlockedWithoutHandoff");
                       GSFail(request, 4);
                       return;
                   }
@@ -649,6 +670,7 @@ static void GSBindScotty(void) {
                           return;
                       }
                       GSCount(@"nativePayloadBlocked");
+                      GSCount(@"scottyBlocked"); // Scotty upload with no request context.
                       if (released)
                           ((void (^)(void))released)();
                       if (done)
@@ -670,6 +692,7 @@ static void GSBindScotty(void) {
                           return;
                       }
                       GSCount(@"nativePayloadBlocked");
+                      GSCount(@"scottyBlocked"); // Scotty upload with no request context.
                       if (done)
                           done(nil, [NSError errorWithDomain:@"GoToHP.Backup" code:4 userInfo:nil]);
                   }));

@@ -35,7 +35,11 @@ static PHSAccount *primaryAccount, *otherAccount;
 @end
 static GMUFingerprint *fixtureFingerprint;
 static atomic_ulong exports;
-static atomic_bool writeExport = NO;
+static atomic_bool writeExport = NO, exportRendered = NO, fixtureRAWOnly = NO;
+static NSArray *lastImported;
+BOOL GSAssetIsRAWOnly(PHAsset *asset) {
+    return atomic_load(&fixtureRAWOnly);
+}
 @implementation PHAsset
 @end
 @interface GSFixtureBundle : NSBundle
@@ -104,6 +108,14 @@ NSArray *GSExportAsset(PHAsset *asset, NSURL *directory, NSError **error) {
         });
     exports++;
     NSURL *file = [directory URLByAppendingPathComponent:@"original.heic"];
+    if (atomic_load(&exportRendered)) { // ProRAW: rendered image first, then the DNG.
+        NSURL *rendered = [directory URLByAppendingPathComponent:@"rendered.heic"],
+              *raw = [directory URLByAppendingPathComponent:@"original.DNG"];
+        [[@"rendered-bytes" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:rendered
+                                                                    atomically:NO];
+        [[@"fixture-bytes" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:raw atomically:NO];
+        return @[ rendered, raw ];
+    }
     if (atomic_load(&writeExport))
         [[@"fixture-bytes" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:file atomically:NO];
     return @[ file ];
@@ -113,6 +125,7 @@ NSString *GSImportFiles(NSArray *files, NSString *account, NSString *quality, NS
     assert([quality isEqual:@"original"]);
     @synchronized(PHAsset.class) {
         queued++;
+        lastImported = [files valueForKey:@"lastPathComponent"];
     }
     return @"job";
 }
@@ -796,9 +809,41 @@ int main(void) {
             NSUInteger uploads = pass == 2 ? 2 : 1;
             assert(exports == exported + uploads && queued == before + uploads);
         }
+        // An upload made before the rendered image existed keeps its DNG and adds only
+        // the rendered image Google Photos fingerprints; the next rescan reuses both.
+        atomic_store(&fixtureRAWOnly, YES);
+        atomic_store(&exportRendered, YES);
+        PHAsset *legacy = [PHAsset new];
+        legacy.localIdentifier = NSUUID.UUID.UUIDString;
+        legacy.modificationDate = [NSDate dateWithTimeIntervalSince1970:3000];
+        NSString *legacyKey = [NSString stringWithFormat:@"%@\n%@\n%@", GSNativeRoutingAccount(),
+                                                         @"original", legacy.localIdentifier];
+        NSMutableDictionary *uploads = [[NSUserDefaults.standardUserDefaults
+            dictionaryForKey:@"dev.tqmane.gunshot.uploadedAssets"] mutableCopy];
+        uploads[legacyKey] =
+            @{@"r" : @3000,
+              @"j" : @"job",
+              @"s" : @[ @"986923bd9259ce04552de3ed555657157b86255a" ]};
+        [NSUserDefaults.standardUserDefaults setObject:uploads
+                                                forKey:@"dev.tqmane.gunshot.uploadedAssets"];
+        exported = exports;
+        before = queued;
+        finished = successes + failures;
+        for (NSUInteger pass = 0; pass < 2; pass++) {
+            id upgrade = Request(GMUAssetUploadRequest.class,
+                                 [[GIPGaiaAccountID alloc] initWithGaiaID:@"fixture-user-A"]);
+            [upgrade setAsset:legacy];
+            [upgrade start];
+            Drain(finished + pass + 1);
+            assert(exports == exported + 1 && queued == before + 1);
+            assert([lastImported isEqual:@[ @"rendered.heic" ]]);
+        }
+        atomic_store(&fixtureRAWOnly, NO);
+        atomic_store(&exportRendered, NO);
         atomic_store(&writeExport, NO);
         NSDictionary *fingerprints = GSBackupRequestsSnapshot();
-        assert([fingerprints[@"reusedUpload"] integerValue] == 1);
+        assert([fingerprints[@"renderedAddedToRAW"] integerValue] == 1);
+        assert([fingerprints[@"reusedUpload"] integerValue] == 2);
         assert([fingerprints[@"fingerprintMatchesUpload"] integerValue] == 1);
         assert([fingerprints[@"fingerprintDiffersFromUpload"] integerValue] == 1);
         NSDate *rendered = [NSDate dateWithTimeIntervalSinceNow:3];
