@@ -20,10 +20,10 @@ static PHAssetResource *GSPreferredResource(NSArray<PHAssetResource *> *resource
         }
     return raw; // Preserve RAW when no rendered/JPEG companion exists.
 }
-// Google Photos fingerprints a RAW-only (ProRAW) photo by its current rendered
-// image data, not the DNG. Export those exact bytes so its existence check can
-// recognise the upload; the DNG is uploaded alongside it.
-static NSURL *GSWriteRenderedImage(PHAsset *asset, NSURL *directory, NSString *stem) {
+// Google Photos fingerprints a photo by PhotoKit's current rendered image data.
+// For most photos that equals the stored file; for ProRAW and some edited or
+// imported photos it does not, so those exact bytes must be what is uploaded.
+static NSData *GSRenderedImageData(PHAsset *asset, UTType **format) {
     Class managerClass = NSClassFromString(@"PHImageManager"),
           optionsClass = NSClassFromString(@"PHImageRequestOptions");
     SEL make = NSSelectorFromString(@"defaultManager"),
@@ -32,7 +32,7 @@ static NSURL *GSWriteRenderedImage(PHAsset *asset, NSURL *directory, NSString *s
     id manager = [managerClass respondsToSelector:make]
                      ? ((id(*)(id, SEL))objc_msgSend)(managerClass, make)
                      : nil;
-    if (!optionsClass || ![manager respondsToSelector:request])
+    if (!asset || !optionsClass || ![manager respondsToSelector:request])
         return nil;
     id options = [optionsClass new];
     [options setValue:@0 forKey:@"version"];      // PHImageRequestOptionsVersionCurrent
@@ -50,12 +50,16 @@ static NSURL *GSWriteRenderedImage(PHAsset *asset, NSURL *directory, NSString *s
     ((int32_t(*)(id, SEL, id, id, id))objc_msgSend)(manager, request, asset, options, handler);
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC)))
         return nil;
-    UTType *format = type ? [UTType typeWithIdentifier:type] : nil;
-    NSString *extension = format.preferredFilenameExtension;
-    if (!data.length || !extension || [format conformsToType:UTTypeRAWImage])
+    UTType *kind = type ? [UTType typeWithIdentifier:type] : nil;
+    if (!data.length || !kind.preferredFilenameExtension || [kind conformsToType:UTTypeRAWImage])
         return nil;
+    *format = kind;
+    return data;
+}
+static NSURL *GSWriteRendered(NSData *data, UTType *format, NSURL *directory, NSString *stem) {
     NSURL *url =
-        [directory URLByAppendingPathComponent:[stem stringByAppendingPathExtension:extension]];
+        [directory URLByAppendingPathComponent:
+                       [stem stringByAppendingPathExtension:format.preferredFilenameExtension]];
     return [data writeToURL:url options:NSDataWritingWithoutOverwriting error:nil] ? url : nil;
 }
 static PHAssetResource *GSPrimaryResource(PHAsset *asset, NSArray *resources) {
@@ -145,14 +149,32 @@ static NSArray<NSURL *> *GSWriteCurrentResources(PHAsset *asset, NSURL *director
         }
         [files addObject:url];
     }
+    if (asset.mediaType != PHAssetMediaTypeImage ||
+        (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive))
+        return files; // Videos and Live Photos keep their resource bytes.
+    UTType *format = nil;
+    NSData *rendered = GSRenderedImageData(asset, &format);
+    NSString *stem = primary.originalFilename.lastPathComponent.stringByDeletingPathExtension;
+    if (!rendered)
+        return files; // Without a rendering the stored file is still uploaded, as before.
     if (GSIsRAWOnly(asset, resources, primary)) {
         // Rendered first: it is the item Google Photos recognises as backed up.
-        // Without it the DNG alone is still uploaded, as before.
-        NSURL *rendered = GSWriteRenderedImage(
-            asset, directory,
-            primary.originalFilename.lastPathComponent.stringByDeletingPathExtension);
-        if (rendered)
-            [files insertObject:rendered atIndex:0];
+        NSURL *url = GSWriteRendered(rendered, format, directory, stem);
+        if (url)
+            [files insertObject:url atIndex:0];
+    } else if (![rendered isEqualToData:[NSData dataWithContentsOfURL:files[0]
+                                                              options:NSDataReadingMappedIfSafe
+                                                                error:nil]]) {
+        // Upload what Google Photos fingerprints, as its own backup would.
+        NSURL *url = files[0];
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        url = GSWriteRendered(rendered, format, directory, stem);
+        if (!url) {
+            if (error)
+                *error = [NSError errorWithDomain:@"Gunshot" code:3 userInfo:nil];
+            return nil;
+        }
+        files[0] = url;
     }
     return files;
 }

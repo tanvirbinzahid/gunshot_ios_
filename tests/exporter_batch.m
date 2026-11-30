@@ -10,6 +10,7 @@ static NSUInteger Queued, Written;
 static BOOL IncludeUnreadable;
 static atomic_int ActiveExports, PeakExports;
 static NSArray *ExpectedResources;
+static BOOL ResourceDiffers; // The stored photo is not PhotoKit's current rendering.
 static NSArray *FixtureResources;
 static BOOL RejectAppend;
 static NSMutableArray<NSMutableData *> *Received;
@@ -105,12 +106,14 @@ static NSData *OriginalBytes(BOOL movie) {
     assert([url.lastPathComponent isEqual:resource.originalFilename]);
     Written++;
     NSError *error = nil;
-    [OriginalBytes(resource.type == PHAssetResourceTypePairedVideo ||
-                   resource.type == PHAssetResourceTypeFullSizePairedVideo ||
-                   resource.type == PHAssetResourceTypeVideo ||
-                   resource.type == PHAssetResourceTypeFullSizeVideo) writeToURL:url
-                                                                         options:0
-                                                                           error:&error];
+    BOOL movie = resource.type == PHAssetResourceTypePairedVideo ||
+                 resource.type == PHAssetResourceTypeFullSizePairedVideo ||
+                 resource.type == PHAssetResourceTypeVideo ||
+                 resource.type == PHAssetResourceTypeFullSizeVideo;
+    NSMutableData *bytes = [OriginalBytes(movie) mutableCopy];
+    if (ResourceDiffers && !movie)
+        ((uint8_t *)bytes.mutableBytes)[bytes.length - 1] ^= 0xff;
+    [bytes writeToURL:url options:0 error:&error];
     completion(error);
 }
 @end
@@ -288,6 +291,14 @@ int main(void) {
             CheckRendition(@[ raw ], PHAssetMediaTypeImage, NO,
                            @[ @"original.heic", @"original.DNG" ]);
             CheckRendition(@[ jpeg, edited ], PHAssetMediaTypeImage, NO, @[ @"edited.HEIC" ]);
+            // A stored photo that differs from the current rendering (edited/imported)
+            // is replaced by the rendering Google Photos fingerprints, even on a name clash.
+            ResourceDiffers = YES;
+            CheckRendition(@[ Resource(PHAssetResourceTypePhoto, @"photo.JPG", @"public.jpeg") ],
+                           PHAssetMediaTypeImage, NO, @[ @"photo.heic" ]);
+            CheckRendition(@[ Resource(PHAssetResourceTypePhoto, @"same.HEIC", @"public.heic") ],
+                           PHAssetMediaTypeImage, NO, @[ @"same.heic" ]);
+            ResourceDiffers = NO;
             CheckRendition(@[ jpeg, movie, editedMovie, edited ], PHAssetMediaTypeImage, YES,
                            @[ @"edited.HEIC", @"edited.MOV" ]);
             CheckRendition(@[ jpeg, movie, edited ], PHAssetMediaTypeImage, YES, nil);

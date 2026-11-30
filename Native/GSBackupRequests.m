@@ -27,6 +27,7 @@
 // SHA-1 of every uploaded file, compared with the native existence fingerprint.
 @property (atomic, copy) NSArray<NSString *> *sha1s;
 @property (nonatomic, strong) PHAsset *asset;
+@property (atomic, copy) NSString *uploadKey;
 @end
 @implementation GSBackupTransfer
 @end
@@ -64,6 +65,23 @@ static void GSRememberUploadedAsset(NSString *key, NSDictionary *entry) {
             [all removeObjectForKey:key];
         [defaults setObject:all forKey:GSUploadedAssetsKey];
     }
+}
+// Google Photos fingerprinted the rendered image, not what was uploaded: let the
+// next rescan export once more (the exporter now sends the rendered bytes). One
+// retry per asset revision, so a persistent mismatch cannot loop uploads.
+static void GSMarkUploadStale(NSString *key) {
+    NSDictionary *entry = key ? GSUploadedAsset(key) : nil;
+    if (!entry || [entry[@"stale"] boolValue])
+        return;
+    if ([entry[@"x"] integerValue] >= 1) {
+        GSCount(@"renderedRetryExhausted");
+        return;
+    }
+    NSMutableDictionary *stale = [entry mutableCopy];
+    stale[@"stale"] = @YES;
+    stale[@"x"] = @([entry[@"x"] integerValue] + 1);
+    GSRememberUploadedAsset(key, stale);
+    GSCount(@"renderedRetryScheduled");
 }
 static NSString *GSHex(const unsigned char *digest) {
     NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
@@ -153,6 +171,7 @@ static void GSRecordFingerprint(id request, id fingerprint) {
         GSHashRendered(asset, 0, ^(NSString *current) {
             if ([current isEqual:hex]) {
                 GSCount(@"fingerprintMatchesRenderedCurrent");
+                GSMarkUploadStale(transfer.uploadKey);
                 return;
             }
             GSHashRendered(asset, 2, ^(NSString *original) {
@@ -349,12 +368,14 @@ static void GSStart(id request, SEL selector, IMP original) {
             NSString *quality = options[@"quality"] ?: @"original";
             NSString *uploadKey =
                 [NSString stringWithFormat:@"%@\n%@\n%@", destination, quality, transfer.localID];
+            transfer.uploadKey = uploadKey;
             NSNumber *revision = asset.modificationDate
                                      ? @(floor(asset.modificationDate.timeIntervalSince1970))
                                      : nil;
             NSString *job = nil;
             NSArray *uploadedSHA1s = nil;
             NSString *uploadedJob = nil;
+            NSNumber *retries = nil;
             NSDictionary *known =
                 !error && authorized && revision ? GSUploadedAsset(uploadKey) : nil;
             if (known) {
@@ -363,14 +384,22 @@ static void GSStart(id request, SEL selector, IMP original) {
                         ? GSRequest(@{@"op" : @"job", @"id" : known[@"j"]}, nil)
                         : nil;
                 NSArray *knownSHA1s = [known[@"s"] isKindOfClass:NSArray.class] ? known[@"s"] : nil;
-                if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length] &&
-                    ![known[@"v"] isEqual:@2] && GSAssetIsRAWOnly(asset)) {
+                BOOL finished =
+                    [state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length];
+                retries = state ? known[@"x"] : nil; // A new revision starts a new bound.
+                if (finished && [known[@"stale"] boolValue]) {
+                    // Fingerprinted by its rendered image: export again and send only
+                    // the bytes not already uploaded.
+                    uploadedSHA1s = knownSHA1s;
+                    uploadedJob = known[@"j"];
+                    GSCount(@"renderedReexported");
+                } else if (finished && ![known[@"v"] isEqual:@2] && GSAssetIsRAWOnly(asset)) {
                     // Uploaded before the rendered image was added: keep that DNG and
                     // send only the rendered image Google Photos fingerprints.
                     uploadedSHA1s = knownSHA1s;
                     uploadedJob = known[@"j"];
                     GSCount(@"renderedAddedToRAW");
-                } else if ([state[@"state"] isEqual:@"completed"] && [state[@"mediaKey"] length]) {
+                } else if (finished) {
                     job = known[@"j"];
                     transfer.sha1s = knownSHA1s;
                     GSCount(@"reusedUpload");
@@ -441,6 +470,8 @@ static void GSStart(id request, SEL selector, IMP original) {
                                    @"s" : transfer.sha1s ?: @[]} mutableCopy];
                             if (!renderedMissing)
                                 entry[@"v"] = @2;
+                            if (retries)
+                                entry[@"x"] = retries; // Keep the one-retry bound.
                             GSRememberUploadedAsset(uploadKey, entry);
                         }
                         break;
