@@ -1,6 +1,6 @@
 Package: dev.tqmane.gunshot
 Name: GoToHP (Gunshot)
-Version: 0.3.1
+Version: 0.3.1+tanvir.1
 Architecture: iphoneos-arm
 Description: Independent Google Photos upload service with in-app settings and queue.
 Maintainer: tqmane

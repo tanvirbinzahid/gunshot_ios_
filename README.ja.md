@@ -6,6 +6,11 @@
 
 脱獄環境（Rootless / Rootful）および非脱獄環境（Sideloading / TrollStore / LiveContainer）の両方に対応しています。
 
+> [!NOTE]
+> ### 🛠️ Tanvir Edition · `v0.3.1+tanvir.1`
+> **[@tanvirbinzahid](https://github.com/tanvirbinzahid)** によるフォークです。iPhone で Google フォトが「スキャン → アップロード → アップロード失敗」を繰り返す問題（ProRAW / DNG、編集・取り込み写真）と、#73・#74 を修正しています。原因（Google フォトは PhotoKit の現在のレンダリング画像の SHA-1 で照合する）と修正内容の詳細は [英語版 README の「What's Fixed in This Fork」](README.md#-whats-fixed-in-this-fork) を参照してください。
+
+
 ---
 
 ## 🌟 主な機能

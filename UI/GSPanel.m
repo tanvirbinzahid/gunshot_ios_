@@ -2,6 +2,9 @@
 #import "GSPanel.h"
 #import "GSPhotosGlass.h"
 #import "GSDeveloperLinks.h"
+#ifndef GS_VERSION
+#define GS_VERSION "dev" // Set from the package control file by the Makefiles.
+#endif
 #import "../Media/GSExporter.h"
 #import "../Media/GSBatchImport.h"
 #import "GSAlbumPicker.h"
@@ -412,7 +415,10 @@
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (self.settingsMode && section == self.queueSection + 1)
-        return [NSString stringWithFormat:GSL(@"Modified by %@"), @"Tanvir (@tanvirbinzahid)"];
+        return [NSString stringWithFormat:@"%@ · v%@",
+                                          [NSString stringWithFormat:GSL(@"Modified by %@"),
+                                                                     @"Tanvir (@tanvirbinzahid)"],
+                                          @GS_VERSION];
     if (section == 0 || section >= self.queueSection)
         return nil;
     return self.controlSections[section - 1][@"footer"];
